@@ -258,13 +258,34 @@
 			margin-top: 10px;
 			min-height: 16px;
 		}
+	#loader {
+			position: fixed;
+			inset: 0;
+			display: flex;
+			align-items: center;
+			justify-content: center;
+			background: #fff;
+			z-index: 9999;
+		}
+		.spinner {
+			width: 44px;
+			height: 44px;
+			border: 4px solid #e0e0e0;
+			border-top-color: #1a73e8;
+			border-radius: 50%;
+			animation: spin 0.8s linear infinite;
+		}
+		@keyframes spin {
+			to { transform: rotate(360deg); }
+		}
 	</style>
 </head>
 <body>
+    <div id="loader"><div class="spinner"></div></div>
     <div id="login-screen" class="login-screen">
         <div class="login-box">
             <h2>IDEALITY</h2>
-            <input type="password" id="login-password" placeholder="Пароль" autocomplete="current-password">
+            <input type="text" id="login-password" placeholder="Пароль" style="-webkit-text-security: disc; text-security: disc;">
             <button id="login-btn">Войти</button>
             <div class="login-error" id="login-error"></div>
         </div>
@@ -323,7 +344,7 @@
 			pickup:   { 1: 'Ожидание', 2: 'Готовится', 3: 'Готов',   4: 'Получен',   9: 'Отменён' },
 			delivery: { 1: 'Ожидание', 2: 'Готовится', 3: 'В пути',  4: 'Доставлен', 9: 'Отменён' }
 		};
-		const DELIVERY_LABELS = { 1: 'Самовывоз', 2: 'Доставка по г. Александров', 3: 'Доставка по Александровскому р-ну' };
+		const DELIVERY_LABELS = { 1: 'Самовывоз' };
 		const PAYMENT_LABELS = { 1: 'Переводом', 2: 'Наличными', 3: 'Картой' };
 
 		const DOM = {
@@ -346,7 +367,8 @@
 			detCommentRow: document.getElementById('det-comment-row'),
 			detTotal: document.getElementById('det-total'),
 			detItems: document.getElementById('det-items'),
-			sound: document.getElementById('newOrderSound')
+			sound: document.getElementById('newOrderSound'),
+			loader: document.getElementById('loader')
 		};
 
 		const orders = new Map();
@@ -369,6 +391,10 @@
 		const statusLabel = (order, code) =>
 			(order.delivery === PICKUP ? STATUS_LABELS.pickup : STATUS_LABELS.delivery)[code] ?? '—';
 
+		const setLoader = visible => {
+			DOM.loader.style.display = visible ? 'flex' : 'none';
+		};
+
 		const setMessage = text => {
 			DOM.list.innerHTML = `<div class="list-message">${esc(text)}</div>`;
 		};
@@ -376,6 +402,7 @@
 		async function login() {
 			DOM.loginError.textContent = '';
 			DOM.loginBtn.disabled = true;
+			setLoader(true);
 
 			const { error } = await supabase.auth.signInWithPassword({
 				email: ADMIN_EMAIL,
@@ -386,6 +413,7 @@
 
 			if (error) {
 				DOM.loginError.textContent = 'Неверный пароль';
+				setLoader(false);
 				return;
 			}
 			showAdmin();
@@ -410,7 +438,12 @@
 
 		async function checkAuth() {
 			const { data: { session } } = await supabase.auth.getSession();
-			session ? showAdmin() : showLogin();
+			if (session) {
+				showAdmin();
+			} else {
+				showLogin();
+				setLoader(false);
+			}
 		}
 
 		function parseCatalog(json) {
@@ -550,32 +583,40 @@
 		}
 
 		async function initOrders() {
-			if (initialized) return;
+			if (initialized) {
+				setLoader(false);
+				return;
+			}
 			initialized = true;
 
 			setMessage('Загрузка...');
-			ensurePrices();
 
-			const { data, error } = await supabase
-				.from('orders')
-				.select('*')
-				.order('date', { ascending: false });
+			try {
+				ensurePrices();
 
-			subscribeRealtime();
+				const { data, error } = await supabase
+					.from('orders')
+					.select('*')
+					.order('date', { ascending: false });
 
-			if (error) {
-				setMessage('Не удалось загрузить заказы');
-				return;
+				subscribeRealtime();
+
+				if (error) {
+					setMessage('Не удалось загрузить заказы');
+					return;
+				}
+				if (!data?.length) {
+					setMessage('Заказов нет');
+					return;
+				}
+
+				data.forEach(order => {
+					orders.set(order.id, order);
+					queueRender(order);
+				});
+			} finally {
+				setLoader(false);
 			}
-			if (!data?.length) {
-				setMessage('Заказов нет');
-				return;
-			}
-
-			data.forEach(order => {
-				orders.set(order.id, order);
-				queueRender(order);
-			});
 		}
 
 		function subscribeRealtime() {
@@ -607,7 +648,7 @@
 			DOM.detPhone.textContent = order.phone ?? '';
 			DOM.detAddress.textContent = order.delivery === PICKUP
 				? DELIVERY_LABELS[PICKUP]
-				: [DELIVERY_LABELS[order.delivery], order.address].filter(Boolean).join(' — ');
+				: order.address ?? '';
 			DOM.detPayment.textContent = PAYMENT_LABELS[order.payment] ?? '';
 
 			DOM.detComment.textContent = order.comment ?? '';
