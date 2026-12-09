@@ -264,7 +264,7 @@
     <div id="login-screen" class="login-screen">
         <div class="login-box">
             <h2>IDEALITY</h2>
-            <input type="text" id="login-password" placeholder="Пароль" style="-webkit-text-security: disc; text-security: disc;">
+            <input type="password" id="login-password" placeholder="Пароль" autocomplete="current-password">
             <button id="login-btn">Войти</button>
             <div class="login-error" id="login-error"></div>
         </div>
@@ -303,57 +303,40 @@
     </div>
 
     <script type="module">
-		import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js/+esm'
-
-		/* ================= SUPABASE ================= */
+		import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/+esm'
 
 		const supabase = createClient(
 			'https://ifnpqhbzxnpjmzyrfmeg.supabase.co',
 			'sb_publishable_MeUokhK8DOqFfaEijaCHEA_MM6jzBbr'
 		);
 
-		/* ================= CONFIG ================= */
+		const PLACEHOLDER = 'images/placeholder.png';
+		const ADMIN_EMAIL = 'admin@panel.com';
+		const CATALOG_URL = 'https://raw.githubusercontent.com/Vovych33/ideality/main/products.json';
+		const PRICES_TTL_MS = 60000;
+		const MAX_QTY = 99;
 
-		const PLACEHOLDER = `images/placeholder.png`;
-		const ADMIN_EMAIL = "admin@panel.com";
+		const PICKUP = 1;
+		const STATUS_CODES = [1, 2, 3, 4, 9];
 
-		/* ===== STATUSES ===== */
-
-		const DELIVERY_STATUSES = [
-			"Ожидание",
-			"Готовится",
-			"В пути",
-			"Доставлен",
-			"Отменён"
-		];
-
-		const PICKUP_STATUSES = [
-			"Ожидание",
-			"Готовится",
-			"Готов",
-			"Получен",
-			"Отменён"
-		];
-
-		/* ================= DOM CACHE ================= */
+		const STATUS_LABELS = {
+			pickup:   { 1: 'Ожидание', 2: 'Готовится', 3: 'Готов',   4: 'Получен',   9: 'Отменён' },
+			delivery: { 1: 'Ожидание', 2: 'Готовится', 3: 'В пути',  4: 'Доставлен', 9: 'Отменён' }
+		};
+		const DELIVERY_LABELS = { 1: 'Самовывоз', 2: 'Доставка по г. Александров', 3: 'Доставка по Александровскому р-ну' };
+		const PAYMENT_LABELS = { 1: 'Переводом', 2: 'Наличными', 3: 'Картой' };
 
 		const DOM = {
-
 			list: document.getElementById('list-container'),
 			status: document.getElementById('det-status'),
-
 			admin: document.getElementById('admin-panel'),
-
 			loginScreen: document.getElementById('login-screen'),
 			loginPassword: document.getElementById('login-password'),
 			loginBtn: document.getElementById('login-btn'),
 			loginError: document.getElementById('login-error'),
-
 			topBar: document.querySelector('.top-bar'),
-
 			empty: document.getElementById('empty-state'),
 			details: document.getElementById('det-card'),
-
 			detOrder: document.getElementById('det-order'),
 			detName: document.getElementById('det-name'),
 			detPhone: document.getElementById('det-phone'),
@@ -362,14 +345,36 @@
 			detComment: document.getElementById('det-comment'),
 			detCommentRow: document.getElementById('det-comment-row'),
 			detTotal: document.getElementById('det-total'),
-			detItems: document.getElementById('det-items')
+			detItems: document.getElementById('det-items'),
+			sound: document.getElementById('newOrderSound')
 		};
 
-		/* ================= AUTH ================= */
+		const orders = new Map();
+		const cardMap = new Map();
+		const queue = [];
 
-		async function login(){
+		let activeOrderId = null;
+		let rendering = false;
+		let initialized = false;
+		let prices = new Map();
+		let pricesLoadedAt = 0;
 
-			DOM.loginError.textContent = "";
+		const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+		const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ESCAPES[ch]);
+		const priceKey = (category, name) => `${category}\u0000${name}`;
+
+		const imageUrl = (category, name) =>
+			`images/${encodeURIComponent(category.trim())}/${encodeURIComponent(name.trim())}.webp`;
+
+		const statusLabel = (order, code) =>
+			(order.delivery === PICKUP ? STATUS_LABELS.pickup : STATUS_LABELS.delivery)[code] ?? '—';
+
+		const setMessage = text => {
+			DOM.list.innerHTML = `<div class="list-message">${esc(text)}</div>`;
+		};
+
+		async function login() {
+			DOM.loginError.textContent = '';
 			DOM.loginBtn.disabled = true;
 
 			const { error } = await supabase.auth.signInWithPassword({
@@ -379,164 +384,112 @@
 
 			DOM.loginBtn.disabled = false;
 
-			if(error){
-				DOM.loginError.textContent = "Неверный пароль";
+			if (error) {
+				DOM.loginError.textContent = 'Неверный пароль';
 				return;
 			}
-
 			showAdmin();
 		}
 
-		function showAdmin(){
-			DOM.loginScreen.style.display = "none";
-			DOM.admin.style.display = "flex";
+		function showAdmin() {
+			DOM.loginScreen.style.display = 'none';
+			DOM.admin.style.display = 'flex';
 			initOrders();
 		}
 
-		function showLogin(){
-			DOM.admin.style.display = "none";
-			DOM.loginScreen.style.display = "flex";
-			DOM.loginPassword.value = "";
+		function showLogin() {
+			DOM.admin.style.display = 'none';
+			DOM.loginScreen.style.display = 'flex';
+			DOM.loginPassword.value = '';
 		}
 
 		DOM.loginBtn.onclick = login;
-
-		DOM.loginPassword.addEventListener('keydown', e=>{
-			if(e.key === 'Enter') login();
+		DOM.loginPassword.addEventListener('keydown', e => {
+			if (e.key === 'Enter') login();
 		});
 
-		async function checkAuth(){
+		async function checkAuth() {
+			const { data: { session } } = await supabase.auth.getSession();
+			session ? showAdmin() : showLogin();
+		}
 
-			const { data:{ session } } = await supabase.auth.getSession();
+		function parseCatalog(json) {
+			const map = new Map();
+			if (!Array.isArray(json)) return map;
+			for (const entry of json) {
+				if (Array.isArray(entry?.products)) {
+					for (const product of entry.products) {
+						if (Number.isFinite(product?.price)) map.set(priceKey(entry.name, product.name), product.price);
+					}
+				} else if (entry?.category && Number.isFinite(entry.price)) {
+					map.set(priceKey(entry.category, entry.name), entry.price);
+				}
+			}
+			return map;
+		}
 
-			if(session){
-				showAdmin();
-			}else{
-				showLogin();
+		async function ensurePrices() {
+			if (prices.size && Date.now() - pricesLoadedAt < PRICES_TTL_MS) return;
+			try {
+				const response = await fetch(`${CATALOG_URL}?t=${Date.now()}`, { cache: 'no-store' });
+				if (!response.ok) return;
+				const parsed = parseCatalog(await response.json());
+				if (parsed.size) {
+					prices = parsed;
+					pricesLoadedAt = Date.now();
+				}
+			} catch {
 			}
 		}
 
-		/* ================= STATE ================= */
-
-		const orders = new Map();
-		const cardMap = new Map();
-
-		let activeOrderId = null;
-		let rendering = false;
-		let queue = [];
-
-		/* ================= HELPERS ================= */
-
-		const getImg = (cat,name)=>
-			`images/${cat.trim()}/${name.trim()}.webp`;
-
-		function setMessage(text){
-			DOM.list.innerHTML = `<div class="list-message">${text}</div>`;
-		}
-
-		function clearList(){
-			DOM.list.innerHTML = "";
-		}
-
-		/* ================= STATUS HELPERS ================= */
-
-		function isPickup(address){
-			return address?.toLowerCase().includes("самовывоз");
-		}
-
-		function getAllowedStatuses(address){
-			return isPickup(address)
-				? PICKUP_STATUSES
-				: DELIVERY_STATUSES;
-		}
-
-		function normalizeStatus(status,address){
-
-			const allowed = getAllowedStatuses(address);
-
-			if(!allowed.includes(status))
-				return allowed[0];
-
-			return status;
-		}
-
-		function buildStatusSelect(address,current){
-
-			const statuses = getAllowedStatuses(address);
-
-			DOM.status.innerHTML = statuses
-				.map(s=>`<option value="${s}" ${s===current?'selected':''}>${s}</option>`)
+		function buildStatusSelect(order) {
+			DOM.status.innerHTML = STATUS_CODES
+				.map(code => `<option value="${code}"${code === order.status ? ' selected' : ''}>${esc(statusLabel(order, code))}</option>`)
 				.join('');
 		}
 
-		/* ================= SAFE UPDATE ================= */
-
-		async function updateOrder(id, patch){
-
-			const { data } = await supabase
+		async function updateOrder(id, patch) {
+			const { data, error } = await supabase
 				.from('orders')
 				.update(patch)
 				.eq('id', id)
 				.select()
 				.single();
 
-			if(!data) return null;
-
-			orders.set(id,data);
+			if (error || !data) return null;
+			orders.set(id, data);
 			return data;
 		}
 
-		/* ================= STATUS CHANGE ================= */
-
-		DOM.status.addEventListener('change', async ()=>{
-
-			if(!activeOrderId) return;
-
-			const old = orders.get(activeOrderId)?.status;
-
-			const updated = await updateOrder(activeOrderId,{
-				status:DOM.status.value
-			});
-
-			if(!updated){
-				DOM.status.value = old;
-			}
+		DOM.status.addEventListener('change', async () => {
+			if (!activeOrderId) return;
+			const previous = orders.get(activeOrderId)?.status;
+			const updated = await updateOrder(activeOrderId, { status: Number(DOM.status.value) });
+			if (!updated) DOM.status.value = previous;
 		});
 
-		/* ================= TOP BAR ================= */
-
-		DOM.topBar.onclick = ()=>{
-
+		DOM.topBar.onclick = () => {
 			cardMap.get(activeOrderId)?.classList.remove('active');
-
-			activeOrderId=null;
-
-			DOM.details.style.display="none";
-			DOM.empty.style.display="block";
+			activeOrderId = null;
+			DOM.details.style.display = 'none';
+			DOM.empty.style.display = 'block';
 		};
 
-		/* ================= RENDER QUEUE ================= */
-
-		function queueRender(order,isNew=false){
-
-			queue.push({order,isNew});
-
-			if(!rendering){
-				rendering=true;
+		function queueRender(order, isNew = false) {
+			queue.push({ order, isNew });
+			if (!rendering) {
+				rendering = true;
 				requestAnimationFrame(processQueue);
 			}
 		}
 
-		function processQueue(){
-
+		function processQueue() {
 			const frag = document.createDocumentFragment();
 			let hasNew = false;
 
-			for(let i = 0; i < 50 && queue.length; i++){
-
+			for (let i = 0; i < 50 && queue.length; i++) {
 				const { order, isNew } = queue.shift();
-
-				if(cardMap.has(order.id)) continue;
+				if (cardMap.has(order.id)) continue;
 
 				const card = createCard(order);
 				cardMap.set(order.id, card);
@@ -549,65 +502,46 @@
 				}
 			}
 
-			if (DOM.list.querySelector('.list-message')) {
-				clearList();
-			}
+			if (DOM.list.querySelector('.list-message')) DOM.list.innerHTML = '';
 
-			if (hasNew) {
-				DOM.list.prepend(frag);
-			} else {
-				DOM.list.appendChild(frag);
-			}
+			hasNew ? DOM.list.prepend(frag) : DOM.list.appendChild(frag);
 
-			queue.length
-				? requestAnimationFrame(processQueue)
-				: rendering = false;
+			if (queue.length) requestAnimationFrame(processQueue);
+			else rendering = false;
 		}
 
-		/* ================= CARD ================= */
+		function createCard(data) {
+			const card = document.createElement('div');
+			card.className = `order-card ${data.viewed ? 'viewed' : 'new'}`;
+			card.dataset.id = data.id;
 
-		function createCard(data){
+			const time = data.date
+				? new Date(data.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+				: '--:--';
 
-			const card=document.createElement('div');
-			card.className=`order-card ${data.viewed?'viewed':'new'}`;
-			card.dataset.id=data.id;
-
-			const time=data.date
-				? new Date(data.date).toLocaleTimeString([],{
-					hour:'2-digit',
-					minute:'2-digit'
-				})
-				:"--:--";
-
-			card.innerHTML=`
-				<span class="time">${time}</span>
+			card.innerHTML = `
+				<span class="time">${esc(time)}</span>
 				<div class="order-info">
-					<div class="sender">Заказ №${data.id}</div>
-					<div class="preview">${data.name}</div>
+					<div class="sender">Заказ №${esc(data.id)}</div>
+					<div class="preview">${esc(data.name)}</div>
 				</div>
 			`;
 
-			card.onclick=async()=>{
-
+			card.onclick = async () => {
 				cardMap.get(activeOrderId)?.classList.remove('active');
-
-				activeOrderId=data.id;
+				activeOrderId = data.id;
 				card.classList.add('active');
 
 				showDetails(data.id);
 
-				if(!data.viewed){
+				if (!data.viewed) {
+					card.classList.replace('new', 'viewed');
+					data.viewed = true;
 
-					card.classList.replace('new','viewed');
-					data.viewed=true;
-
-					const updated=await updateOrder(data.id,{
-						viewed:true
-					});
-
-					if(!updated){
-						card.classList.replace('viewed','new');
-						data.viewed=false;
+					const updated = await updateOrder(data.id, { viewed: true });
+					if (!updated) {
+						card.classList.replace('viewed', 'new');
+						data.viewed = false;
 					}
 				}
 			};
@@ -615,149 +549,143 @@
 			return card;
 		}
 
-		/* ================= INIT ================= */
+		async function initOrders() {
+			if (initialized) return;
+			initialized = true;
 
-		async function initOrders(){
+			setMessage('Загрузка...');
+			ensurePrices();
 
-			setMessage("Загрузка...");
-
-			const {data} = await supabase
+			const { data, error } = await supabase
 				.from('orders')
 				.select('*')
-				.order('date',{ascending:false});
+				.order('date', { ascending: false });
 
-			if(!data?.length){
-				setMessage("Заказов нет");
+			subscribeRealtime();
+
+			if (error) {
+				setMessage('Не удалось загрузить заказы');
+				return;
+			}
+			if (!data?.length) {
+				setMessage('Заказов нет');
 				return;
 			}
 
-			data.forEach(o=>{
-				orders.set(o.id,o);
-				queueRender(o);
+			data.forEach(order => {
+				orders.set(order.id, order);
+				queueRender(order);
 			});
-
-			subscribeRealtime();
 		}
 
-		/* ================= REALTIME ================= */
-
-		function subscribeRealtime(){
-
+		function subscribeRealtime() {
 			supabase.channel('orders')
-
-				.on('postgres_changes',{
-					event:'INSERT',
-					schema:'public',
-					table:'orders'
-				},payload=>{
-					const o=payload.new;
-					if(orders.has(o.id)) return;
-					orders.set(o.id,o);
-					queueRender(o,true);
-					document.getElementById('newOrderSound').play();
+				.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, payload => {
+					const order = payload.new;
+					if (orders.has(order.id)) return;
+					orders.set(order.id, order);
+					queueRender(order, true);
+					DOM.sound.play().catch(() => {});
 				})
-
-				.on('postgres_changes',{
-					event:'UPDATE',
-					schema:'public',
-					table:'orders'
-				},payload=>{
-					const o=payload.new;
-					orders.set(o.id,o);
-					if(activeOrderId===o.id){
-						showDetails(o.id);
-					}
+				.on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'orders' }, payload => {
+					const order = payload.new;
+					orders.set(order.id, order);
+					if (activeOrderId === order.id) showDetails(order.id);
 				})
-
 				.subscribe();
 		}
 
-		/* ================= DETAILS ================= */
+		function showDetails(id) {
+			const order = orders.get(id);
+			if (!order) return;
 
-		function showDetails(id){
+			DOM.empty.style.display = 'none';
+			DOM.details.style.display = 'block';
 
-			const d=orders.get(id);
-			if(!d) return;
+			DOM.detOrder.textContent = `Заказ №${id}`;
+			DOM.detName.textContent = order.name ?? '';
+			DOM.detPhone.textContent = order.phone ?? '';
+			DOM.detAddress.textContent = order.delivery === PICKUP
+				? DELIVERY_LABELS[PICKUP]
+				: [DELIVERY_LABELS[order.delivery], order.address].filter(Boolean).join(' — ');
+			DOM.detPayment.textContent = PAYMENT_LABELS[order.payment] ?? '';
 
-			d.status = normalizeStatus(d.status,d.address);
+			DOM.detComment.textContent = order.comment ?? '';
+			DOM.detCommentRow.style.display = order.comment ? 'block' : 'none';
 
-			DOM.empty.style.display="none";
-			DOM.details.style.display="block";
+			buildStatusSelect(order);
+			renderItems(order.products);
 
-			DOM.detOrder.innerText="Заказ №"+id;
-			DOM.detName.innerText=d.name;
-			DOM.detPhone.innerText=d.phone;
-			DOM.detAddress.innerText=d.address;
-			DOM.detPayment.innerText=d.payment;
-
-			if(d.comment){
-				DOM.detComment.innerText=d.comment;
-				DOM.detCommentRow.style.display="block";
-			}else{
-				DOM.detCommentRow.style.display="none";
-			}
-
-			DOM.detTotal.innerText=d.products?.total ?? 0;
-
-			buildStatusSelect(d.address,d.status);
-
-			renderItems(d.products);
+			ensurePrices().then(() => {
+				if (activeOrderId === id) renderItems(orders.get(id)?.products);
+			});
 		}
 
-		/* ================= ITEMS ================= */
+		function readQuantity(value) {
+			const raw = value !== null && typeof value === 'object' ? value.quantity : value;
+			const qty = Math.trunc(Number(raw));
+			return Number.isFinite(qty) ? Math.min(Math.max(qty, 0), MAX_QTY) : 0;
+		}
 
-		function renderItems(products){
+		function renderItems(products) {
+			let total = 0;
+			let missingPrice = false;
+			let rows = '';
 
-			let html=`
-				<strong>Состав заказа:</strong><br>
-				<table class="order-items-table">
-				<thead>
-					<tr>
-						<th>Наименование</th>
-						<th>Количество</th>
-						<th>Стоимость</th>
-					</tr>
-				</thead>
-				<tbody>
-			`;
+			if (products && typeof products === 'object') {
+				for (const [category, group] of Object.entries(products)) {
+					if (group === null || typeof group !== 'object') continue;
 
-			if(products){
+					for (const [name, value] of Object.entries(group)) {
+						const qty = readQuantity(value);
+						if (!qty) continue;
 
-				for(const [cat,prods] of Object.entries(products)){
+						const price = prices.get(priceKey(category, name));
+						const cost = price === undefined ? null : price * qty;
+						if (cost === null) missingPrice = true;
+						else total += cost;
 
-					if(cat==='total') continue;
-
-					for(const [name,det] of Object.entries(prods)){
-
-						const qty=det.quantity||det.count||1;
-						const total=qty*(det.price||0);
-						const img=getImg(cat,name);
-
-						html+=`
-						<tr>
-							<td>
-								<div style="display:flex;align-items:center;">
-									<img src="${img}"
-										 class="order-item-image"
-										 onerror="this.src='${PLACEHOLDER}'">
-									<div>
-										<div>${name}</div>
-										<div>${cat}</div>
+						rows += `
+							<tr>
+								<td>
+									<div style="display:flex;align-items:center;">
+										<img src="${esc(imageUrl(category, name))}" class="order-item-image" alt="">
+										<div>
+											<div>${esc(name)}</div>
+											<div>${esc(category)}</div>
+										</div>
 									</div>
-								</div>
-							</td>
-							<td>${qty} шт.</td>
-							<td>${total} ₽</td>
-						</tr>`;
+								</td>
+								<td>${qty} шт.</td>
+								<td>${cost === null ? '—' : `${cost} ₽`}</td>
+							</tr>`;
 					}
 				}
 			}
 
-			html+="</tbody></table>";
+			DOM.detItems.innerHTML = `
+				<strong>Состав заказа:</strong><br>
+				<table class="order-items-table">
+					<thead>
+						<tr>
+							<th>Наименование</th>
+							<th>Количество</th>
+							<th>Стоимость</th>
+						</tr>
+					</thead>
+					<tbody>${rows}</tbody>
+				</table>`;
 
-			DOM.detItems.innerHTML=html;
+			DOM.detItems.querySelectorAll('img').forEach(img => {
+				img.onerror = () => {
+					img.onerror = null;
+					img.src = PLACEHOLDER;
+				};
+			});
+
+			DOM.detTotal.textContent = missingPrice ? `${total} (часть цен не найдена)` : total;
 		}
-		
+
 		checkAuth();
 	</script>
 	<audio id="newOrderSound" src="order.mp3" preload="auto"></audio>
